@@ -1,4 +1,5 @@
-// Nonogram solver: exact line DP + propagation, cell probing, depth-first search.
+// Nonogram solver: exact line DP + propagation, cell probing, line-placement
+// branching, depth-first search.
 // Deterministic: all limits are counted in line solves, never the wall clock, so
 // two runs on the same set produce byte-identical answers.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -20,6 +21,7 @@ class Solver {
   work = 0; budget: number; over = false;
   fwd: Uint8Array; bwd: Uint8Array; eb: Int32Array; fb: Int32Array;
   canE: Uint8Array; fm: Int32Array; lb: Int8Array; lo: Int8Array;
+  pc0: Int32Array; pc1: Int32Array;
   rd: Uint8Array; cd: Uint8Array;
   constructor(p: Puz, budget: number) {
     this.w = p.w; this.h = p.h; this.rows = p.rows; this.cols = p.cols;
@@ -33,6 +35,7 @@ class Solver {
     this.canE = new Uint8Array(ml); this.fm = new Int32Array(ml + 1);
     this.lb = new Int8Array(ml); this.lo = new Int8Array(ml);
     this.rd = new Uint8Array(p.h); this.cd = new Uint8Array(p.w);
+    this.pc0 = new Int32Array(ml + 1); this.pc1 = new Int32Array(ml + 1);
   }
   // Exact line solve: writes into `out` every cell all placements agree on.
   // Returns false when no placement fits the known cells.
@@ -169,8 +172,16 @@ class Solver {
   }
   // Cell probing: every unknown cell tried both ways; a value that contradicts
   // is ruled out, and cells both trials agree on are kept. Work-budgeted.
+  // Progress-gated: from the second pass on, a pass that forces fewer than
+  // ten cells is not earning its keep — on wide-open grids a pass costs tens
+  // of thousands of line solves for single cells — so probing stops and the
+  // search takes over instead.
   probe(g: Int8Array): Status {
+    let pass = 0;
     for (let moved = true; moved && !this.over;) {
+      pass++;
+      let unk0 = 0;
+      for (let i = 0; i < g.length; i++) if (g[i] === U) unk0++;
       moved = false;
       for (let cell = 0; cell < g.length; cell++) {
         if (g[cell] !== U || this.over) continue;
@@ -191,6 +202,11 @@ class Solver {
           moved = true;
         }
       }
+      if (pass >= 2 && moved && !this.over) {
+        let unk1 = 0;
+        for (let i = 0; i < g.length; i++) if (g[i] === U) unk1++;
+        if (unk0 - unk1 < 10) return 'stuck';
+      }
     }
     return 'stuck';
   }
@@ -210,6 +226,102 @@ class Solver {
     }
     return best;
   }
+  // Count a line's placements consistent with its known cells, capped at
+  // cap+1. DP over blocks: f[j][i] = ways to place the first j blocks in the
+  // first i cells, a block ending at i needing a non-filled separator before
+  // it (except the first block) and no empty cell inside it.
+  countPlacements(line: Int8Array, L: number, clue: Clue, cap: number): number {
+    const k = clue.length;
+    const lim = cap + 1;
+    const { eb, pc0, pc1 } = this;
+    eb[0] = 0;
+    for (let i = 0; i < L; i++) eb[i + 1] = eb[i] + (line[i] === E ? 1 : 0);
+    const noE = (a: number, b: number) => eb[b] - eb[a] === 0;
+    let prev = pc0, cur = pc1;
+    prev[0] = 1;
+    for (let i = 1; i <= L; i++) prev[i] = line[i - 1] === F ? 0 : prev[i - 1];
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1]!;
+      cur[0] = 0;
+      for (let i = 1; i <= L; i++) {
+        let v = line[i - 1] === F ? 0 : cur[i - 1];
+        const s = i - len;
+        if (s >= 0 && noE(s, i)) {
+          if (j === 1) v += prev[s];
+          else if (s >= 1 && line[s - 1] !== F) v += prev[s - 1];
+        }
+        cur[i] = v > lim ? lim : v;
+      }
+      const tmp = prev; prev = cur; cur = tmp;
+    }
+    return prev[L];
+  }
+  // Enumerate every placement of a line consistent with its known cells.
+  // Only called when countPlacements says there are few, so this stays small.
+  enumPlacements(line: Int8Array, L: number, clue: Clue): Int8Array[] {
+    const k = clue.length;
+    const out: Int8Array[] = [];
+    const starts = new Int32Array(k);
+    const need = new Int32Array(k + 1); // cells needed from block j onward
+    for (let j = k - 1; j >= 0; j--) need[j] = need[j + 1] + clue[j]! + 1;
+    const rec = (j: number, end: number): void => {
+      // end = first cell after the previous block (0 when j === 0); every
+      // cell in [end, s) is forced empty, and the next block starts at s.
+      if (out.length > 256) return;
+      if (j === k) {
+        for (let i = end; i < L; i++) if (line[i] === F) return;
+        const pl = new Int8Array(L).fill(E);
+        for (let t = 0; t < k; t++) {
+          const s = starts[t]!;
+          for (let c = s; c < s + clue[t]!; c++) pl[c] = F;
+        }
+        out.push(pl);
+        return;
+      }
+      const len = clue[j]!;
+      const maxS = L - (need[j] - 1);
+      const first = j === 0 ? 0 : end + 1; // at least one empty separator cell
+      for (let s = first; s <= maxS; s++) {
+        let ok = true;
+        for (let c = end; c < s; c++) if (line[c] === F) { ok = false; break; }
+        if (!ok) break; // a filled cell in [end, s) blocks every later start too
+        for (let c = s; c < s + len; c++) if (line[c] === E) { ok = false; break; }
+        if (!ok) continue;
+        starts[j] = s;
+        rec(j + 1, s + len);
+      }
+    };
+    rec(0, 0);
+    return out;
+  }
+  // The line (row or column) with the fewest placements above one, capped at
+  // 64: branching over a whole line's placements collapses the search far
+  // faster than branching over single cells. Lines with more than 24 unknown
+  // cells are skipped before counting: their placement counts are astronomical
+  // and counting them at every node costs more than the branching ever saves.
+  // Null when no line qualifies.
+  bestLine(g: Int8Array): { row: boolean; idx: number; pls: Int8Array[] } | null {
+    const { w, h } = this;
+    let best: { row: boolean; idx: number; pls: Int8Array[] } | null = null;
+    let bestN = 65;
+    const consider = (isRow: boolean, idx: number, L: number, clue: Clue): void => {
+      let unk = 0;
+      for (let i = 0; i < L; i++) {
+        const v = isRow ? g[idx * w + i] : g[i * w + idx];
+        this.lb[i] = v;
+        if (v === U) unk++;
+      }
+      if (!unk || unk > 24) return;
+      if (++this.work > this.budget) { this.over = true; return; }
+      const n = this.countPlacements(this.lb, L, clue, 64);
+      if (n <= 1 || n >= bestN) return;
+      bestN = n;
+      best = { row: isRow, idx, pls: this.enumPlacements(this.lb, L, clue) };
+    };
+    for (let y = 0; y < h && !this.over; y++) consider(true, y, w, this.rows[y]!);
+    for (let x = 0; x < w && !this.over; x++) consider(false, x, h, this.cols[x]!);
+    return best;
+  }
   // Depth-first search. Probing runs at shallow nodes only: it is the most
   // expensive step, and deeper nodes are already heavily constrained.
   search(g: Int8Array, depth: number): boolean {
@@ -217,6 +329,18 @@ class Solver {
     let st = this.propagate(g);
     if (st === 'solved') return true;
     if (st === 'bad' || this.over) return false;
+    const br = this.bestLine(g);
+    if (this.over) return false;
+    if (br) {
+      for (const pl of br.pls) {
+        const t = g.slice();
+        if (br.row) { for (let x = 0; x < this.w; x++) t[br.idx * this.w + x] = pl[x]!; }
+        else { for (let y = 0; y < this.h; y++) t[y * this.w + br.idx] = pl[y]!; }
+        if (this.search(t, depth + 1)) { g.set(t); return true; }
+        if (this.over) return false;
+      }
+      return false;
+    }
     if (depth <= 1) {
       st = this.probe(g);
       if (st === 'solved') return true;
